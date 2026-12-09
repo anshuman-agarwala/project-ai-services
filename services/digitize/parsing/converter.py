@@ -30,71 +30,6 @@ for _logger_name in ("docling", "docling_core", "docling_ibm_models", "docling_p
     get_logger(_logger_name)
 
 
-def _patch_rapidocr():
-    """Apply compatibility patches to RapidOCR 3.x for ppc64le & Docling."""
-    try:
-        from types import SimpleNamespace
-        import numpy as np
-        import cv2
-        import rapidocr
-        from rapidocr import RapidOCR
-
-        # 1. Patch RapidOCR.crop_text_regions with exact float32 perspective transform
-        if not getattr(RapidOCR, "_digitize_patched", False):
-            def _fixed_crop_text_regions(self, img: np.ndarray, det_boxes: np.ndarray):
-                img_crop_list = []
-                for box in det_boxes:
-                    pts = np.array(box, dtype=np.float32)
-                    w = max(int(np.linalg.norm(pts[0] - pts[1])), 1)
-                    h = max(int(np.linalg.norm(pts[0] - pts[3])), 1)
-                    pts_std = np.array([[0, 0], [w, 0], [w, h], [0, h]], dtype=np.float32)
-                    M = cv2.getPerspectiveTransform(pts, pts_std)
-                    crop = cv2.warpPerspective(
-                        img,
-                        M,
-                        (w, h),
-                        borderMode=cv2.BORDER_CONSTANT,
-                        borderValue=(255, 255, 255),
-                    )
-                    if h * 1.0 / w >= 1.5:
-                        crop = np.rot90(crop)
-                    img_crop_list.append(crop)
-                return img_crop_list
-
-            RapidOCR.crop_text_regions = _fixed_crop_text_regions
-            RapidOCR._digitize_patched = True
-
-        # 2. Patch TextRecognizer to safely accept TextClsOutput or list of crops
-        import rapidocr.ch_ppocr_rec.main as r_rec
-        rec_cls = getattr(r_rec, "TextRecognizer", getattr(r_rec, "TextRec", None))
-        if rec_cls and not getattr(rec_cls, "_digitize_patched", False):
-            orig_rec_call = rec_cls.__call__
-
-            def _safe_rec_call(self, args):
-                if hasattr(args, "img_list"):
-                    img_list = args.img_list
-                elif isinstance(args, list):
-                    img_list = args
-                elif isinstance(args, np.ndarray):
-                    img_list = [args]
-                elif hasattr(args, "img"):
-                    img_list = [args.img] if isinstance(args.img, np.ndarray) else args.img
-                else:
-                    img_list = args
-
-                adapted_args = SimpleNamespace(
-                    img=img_list,
-                    return_word_box=getattr(args, "return_word_box", False),
-                )
-                return orig_rec_call(self, adapted_args)
-
-            rec_cls.__call__ = _safe_rec_call
-            rec_cls._digitize_patched = True
-
-    except Exception as exc:
-        logger.warning(f"Could not apply RapidOCR patch: {exc}")
-
-
 def _make_db_cancel_check(task_id: str):
     """
     Return a zero-argument callable that queries the DB for the task's current
@@ -275,7 +210,6 @@ def get_doc_converter(ocr_doc=False):
         logger.debug("DOCLING_MODELS_PATH not set. Docling will use default model loading behavior.")
 
     if ocr_doc:
-        _patch_rapidocr()
         from docling.datamodel.pipeline_options import RapidOcrOptions
         ocr_options = RapidOcrOptions(
             backend="onnxruntime",
